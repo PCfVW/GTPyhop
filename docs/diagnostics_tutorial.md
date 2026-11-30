@@ -181,8 +181,8 @@ separately too:
 print(report.action)          # 'drive'
 print(report.args)            # ('truck1', 'warehouse')
 print(report.blocking_vars)   # ['fuel']
-print([a.source for a in report.candidates])
-print([a.source for a in report.blocking])
+print([a.requirement for a in report.candidates])
+print([a.requirement for a in report.blocking])
 ```
 
 ```
@@ -198,6 +198,11 @@ precondition but not as **blocking**, because the truck was at `depot` and the
 destination was `warehouse`, so that half held. Reading the source alone could only ever
 give you the candidate list; it takes the state snapshot to narrow it to the one that
 actually failed.
+
+Each atom's `requirement` is what the action needs of it. Here it is the domain's own
+text, because `drive` wraps its effects in the test; an atom lifted from a guard-and-bail
+such as `if not state.ok[x] or state.locked[x]: return False` reads
+`not (state.locked[x])` instead, while its `source` keeps the bare expression as written.
 
 That is the whole idea — the source says *what could block*, the snapshot says *what did*.
 

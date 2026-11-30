@@ -40,6 +40,8 @@ print(report.summary())        # "pickup('a') was blocked by: s.clear[x] == True
 report.action                  # 'pickup'
 report.args                    # ('a',)
 report.blocking                # atoms that evaluated false
+report.blocking[0].requirement # what the action required: `not (...)` for an atom a bail negates
+report.blocking[0].source      # the bare expression as written in the domain
 report.blocking_vars           # ['clear']
 report.candidates              # every guard atom found
 report.unevaluated             # atoms that could not be decided, each with a reason

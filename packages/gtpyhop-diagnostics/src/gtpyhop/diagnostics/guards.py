@@ -45,9 +45,14 @@ class GuardAtom(object):
     One conjunct of an action's precondition, with everything needed to
     evaluate it later and to describe it to a human.
 
-    `negated` records which idiom it came from: an atom lifted from a
-    guard-and-bail `if` must be inverted to become a requirement, and the
-    evaluator needs to know that to decide whether the atom held.
+    `source` is the domain's own text of the sub-expression, and `negated` is
+    its polarity within the requirement: when True, the requirement needs
+    `source` to be false. It does not say which idiom the atom came from -- a
+    bail `if not A or not B: return False` gives A and B with negated False,
+    and a wrapping `if not (A or B):` gives them with negated True. The
+    evaluator needs it to decide whether the atom held, and `requirement` is
+    the text to show a reader, `not (source)` when negated: `source` alone
+    would state the opposite of what the action requires.
 
     `if_id` names the `if` statement the atom was lifted from, as that
     statement's (lineno, col_offset). Atoms sharing it are adjacent in
@@ -67,10 +72,14 @@ class GuardAtom(object):
         self.lineno = lineno
         self.if_id = if_id
 
+    @property
+    def requirement(self):
+        """What the action requires of this atom, as text: `source`, or `not (source)`."""
+        return "not ({})".format(self.source) if self.negated else self.source
+
     def __repr__(self):
-        shape = "not ({})" if self.negated else "{}"
         return "GuardAtom({!r}, vars={}, line={})".format(
-            shape.format(self.source), list(self.state_vars), self.lineno)
+            self.requirement, list(self.state_vars), self.lineno)
 
 
 class ActionGuards(object):
@@ -136,10 +145,14 @@ def _requirement_atoms(test, negated):
 
     Returns [(node, negated), ...], every node a sub-expression of `test`, so
     each atom can still be rendered from and evaluated as the domain's own
-    source. A `not` is only looked through when that actually splits
-    something, except directly under a bail, where it is the double negation
-    of `if not (...): return False` and the positive requirement is the clearer
-    thing to report.
+    source. A `not` is looked through wherever the polarity is negative,
+    whether or not that splits anything: kept, it would be an atom reading
+    `not (not X)`, and the positive `X` is the clearer thing to report. That
+    covers the double negation of `if not (...): return False`, and equally a
+    `not` deeper down, such as the `not B` of a wrapping
+    `if not (A or not B):`, which splits nothing and still yields `B`. Where
+    the polarity is positive, a `not` is looked through only when that splits
+    something, and a lone `not X` otherwise stays as written.
     """
     if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
         inner = _requirement_atoms(test.operand, not negated)

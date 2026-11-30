@@ -38,6 +38,15 @@ gives, non-empty exactly when the requirement fails; in every state, raising
 or not, no atom Python did evaluate is reported as not reached. Two concrete cases follow: the fuel shape
 end to end through the planner, and the bundled netrunner guard it was found
 next to.
+
+A bail on `A or B` makes negated atoms routine, and a negated atom's source
+states the opposite of what the action requires: in `if not state.ok[x] or
+state.locked[x]: return False`, the requirement on the second atom is
+`not (state.locked[x])`. Printing the bare source with held=True read as
+"locked is True" when it was False. The lock case pins that every rendering
+-- an AtomResult's repr and the summary's blocking and not-reached lists --
+shows the requirement, and the fuel case checks its not-reached atom the same
+way.
 """
 
 import ast
@@ -313,20 +322,25 @@ gtpyhop.declare_actions(a_go)
 '''
 
 
-@case('reported reproduction: only the fuel guard is named')
-def _():
+def plan_and_explain(domain_src, state, task):
+    """Plan `task` in the domain `domain_src` defines, and explain the dead end."""
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, 'domain.py')
         with open(path, 'w') as handle:
-            handle.write(REPRO)
+            handle.write(domain_src)
         namespace = {}
-        quiet(exec, compile(REPRO, path, 'exec'), namespace)
-        state = gtpyhop.State('s')
-        state.locked_a, state.locked_b = {'x': True}, {'x': False}
-        state.fuel, state.at = {'x': 0}, {'x': 'here'}
+        quiet(exec, compile(domain_src, path, 'exec'), namespace)
         with quiet(gtpyhop.PlannerSession, domain=namespace['domain'], verbose=0) as session:
-            result = quiet(session.find_plan, state, [('a_go', 'x')], trace=True, trace_state=True)
-        report = explain_dead_end(result.trace, path)
+            result = quiet(session.find_plan, state, [task], trace=True, trace_state=True)
+        return explain_dead_end(result.trace, path)
+
+
+@case('reported reproduction: only the fuel guard is named')
+def _():
+    state = gtpyhop.State('s')
+    state.locked_a, state.locked_b = {'x': True}, {'x': False}
+    state.fuel, state.at = {'x': 0}, {'x': 'here'}
+    report = plan_and_explain(REPRO, state, ('a_go', 'x'))
     want = "a_go('x') was blocked by: state.fuel[x] > 0"
     return report.summary() == want, report.summary()
 
@@ -349,21 +363,15 @@ gtpyhop.declare_actions(a_drive)
 
 @case('`not hasattr(s, X) or s.X[k] <= 0` bail: hasattr blocks, the rest is not reached')
 def _():
-    with tempfile.TemporaryDirectory() as tmp:
-        path = os.path.join(tmp, 'domain.py')
-        with open(path, 'w') as handle:
-            handle.write(FUEL)
-        namespace = {}
-        quiet(exec, compile(FUEL, path, 'exec'), namespace)
-        state = gtpyhop.State('s')           # no `fuel` at all
-        state.at = {'x': 'here'}
-        with quiet(gtpyhop.PlannerSession, domain=namespace['domain'], verbose=0) as session:
-            result = quiet(session.find_plan, state, [('a_drive', 'x')], trace=True, trace_state=True)
-        report = explain_dead_end(result.trace, path)
-    got = ([r.source for r in report.blocking], [r.source for r in report.not_reached],
-           [r.source for r in report.unevaluated], report.note)
-    want = (["hasattr(state, 'fuel')"], ['state.fuel[x] <= 0'], [], None)
-    return got == want and 'not reached' in report.summary(), (got, report.summary())
+    state = gtpyhop.State('s')               # no `fuel` at all
+    state.at = {'x': 'here'}
+    report = plan_and_explain(FUEL, state, ('a_drive', 'x'))
+    got = ([r.requirement for r in report.blocking], [r.requirement for r in report.not_reached],
+           [r.requirement for r in report.unevaluated], report.note, report.summary())
+    want = (["hasattr(state, 'fuel')"], ['not (state.fuel[x] <= 0)'], [], None,
+            "a_drive('x') was blocked by: hasattr(state, 'fuel') "
+            "-- not reached: not (state.fuel[x] <= 0)")
+    return got == want, got
 
 
 @case('bundled android_netrunner `current_run is None or current_run.get(...)` bail')
@@ -381,6 +389,39 @@ def _():
     got = [(r.source, r.held, r.skipped_by is not None) for r in results]
     want = [('state.current_run is None', False, False),
             ("state.current_run.get('run_ended')", None, True)]
+    return got == want, got
+
+
+# --- a negated atom is shown as the requirement it is ------------------------
+
+LOCK = '''
+import gtpyhop
+domain = gtpyhop.Domain('guard_check_lock')
+
+def a_open(state, x):
+    if not state.ok[x] or state.locked[x]:
+        return False
+    state.open[x] = True
+    return state
+
+gtpyhop.declare_actions(a_open)
+'''
+
+
+@case('a negated atom reads as `not (...)`, never as its bare source')
+def _():
+    got = []
+    for ok, locked in ((False, False), (True, True)):
+        state = gtpyhop.State('s')
+        state.ok, state.locked, state.open = {'x': ok}, {'x': locked}, {'x': False}
+        report = plan_and_explain(LOCK, state, ('a_open', 'x'))
+        got.append(([repr(r) for r in report.candidates], report.summary()))
+    want = [(["AtomResult('state.ok[x]', held=False)",
+              "AtomResult('not (state.locked[x])', held=True)"],
+             "a_open('x') was blocked by: state.ok[x]"),
+            (["AtomResult('state.ok[x]', held=True)",
+              "AtomResult('not (state.locked[x])', held=False)"],
+             "a_open('x') was blocked by: not (state.locked[x])")]
     return got == want, got
 
 

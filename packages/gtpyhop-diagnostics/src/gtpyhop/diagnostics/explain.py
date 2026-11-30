@@ -51,6 +51,10 @@ class AtomResult(object):
     atom of the same `if` had already failed: Python's short-circuit would
     never have evaluated it, so it is not reached rather than undecided. It
     holds the AtomResult of that earlier, failed atom.
+
+    `held` is whether the requirement held, so it pairs with `requirement`
+    (`not (state.locked[x])`, held=True), not with `source`
+    (`state.locked[x]`), which for a negated atom states the opposite.
     """
 
     __slots__ = ("atom", "held", "reason", "skipped_by")
@@ -66,15 +70,19 @@ class AtomResult(object):
         return self.atom.source
 
     @property
+    def requirement(self):
+        return self.atom.requirement
+
+    @property
     def state_vars(self):
         return self.atom.state_vars
 
     def __repr__(self):
         if self.skipped_by is not None:
-            return "AtomResult({!r}, not reached)".format(self.source)
+            return "AtomResult({!r}, not reached)".format(self.requirement)
         if self.held is None:
-            return "AtomResult({!r}, unevaluated: {})".format(self.source, self.reason)
-        return "AtomResult({!r}, held={})".format(self.source, self.held)
+            return "AtomResult({!r}, unevaluated: {})".format(self.requirement, self.reason)
+        return "AtomResult({!r}, held={})".format(self.requirement, self.held)
 
 
 class DeadEndReport(object):
@@ -130,10 +138,10 @@ class DeadEndReport(object):
         if not self.blocking:
             detail = self.note or "no precondition atom evaluated false"
             return "{}{} -- {}".format(self.action, _fmt_args(self.args), detail)
-        parts = "; ".join(r.source for r in self.blocking)
+        parts = "; ".join(r.requirement for r in self.blocking)
         skipped = self.not_reached
         if skipped:
-            parts += " -- not reached: " + "; ".join(r.source for r in skipped)
+            parts += " -- not reached: " + "; ".join(r.requirement for r in skipped)
         return "{}{} was blocked by: {}".format(
             self.action, _fmt_args(self.args), parts)
 
