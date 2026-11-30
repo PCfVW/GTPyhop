@@ -43,6 +43,7 @@ report.blocking                # atoms that evaluated false
 report.blocking_vars           # ['clear']
 report.candidates              # every guard atom found
 report.unevaluated             # atoms that could not be decided, each with a reason
+report.not_reached             # atoms an earlier failed atom of the same `if` short-circuited past
 ```
 
 `explain_dead_end` accepts a `.py` file or a directory to search, so you can point
@@ -136,6 +137,7 @@ what it could not determine, so every degraded case is reported rather than rais
 | dead end is `malformed_return` | reported as such, with what the action actually returned |
 | action's source not found | says so, naming the action and where it looked |
 | an atom raises, or calls an unresolvable helper | that atom lands in `unevaluated` with the reason |
+| an atom raises after an earlier atom of the same `if` failed (`if not hasattr(state, 'fuel') or state.fuel[x] <= 0`) | it lands in `not_reached`: Python's short-circuit never evaluated it either, so the diagnosis stays conclusive |
 
 ## A note on executing domain code
 

@@ -23,6 +23,21 @@ two properties at once -- each atom is implied by the requirement (it is
 sound), and together they imply it (none was lost). The rest pin the
 documented idioms, the reported reproduction end to end, and the bundled
 actions the fix changed.
+
+Splitting a test into atoms has a second cost, which the truth table cannot
+see because its leaves never raise: each atom is evaluated on its own, so one
+that the test's short-circuit protects can raise although Python never
+evaluated it. `if not hasattr(state, 'fuel') or state.fuel[x] <= 0: return
+False`, with no `fuel`, rightly blames the hasattr, but evaluating the second
+atom raises AttributeError, and reporting that as unevaluated made a clean
+diagnosis look inconclusive. Such an atom is now reported as not reached. The
+partial-leaf case is the generic invariant for it: with leaves that can
+raise, in every state where the real test evaluates without raising, no atom
+is left unevaluated, and the blocking set is what evaluating each atom alone
+gives, non-empty exactly when the requirement fails; in every state, raising
+or not, no atom Python did evaluate is reported as not reached. Two concrete cases follow: the fuel shape
+end to end through the planner, and the bundled netrunner guard it was found
+next to.
 """
 
 import ast
@@ -30,6 +45,7 @@ import io
 import itertools
 import os
 import random
+import re
 import sys
 import tempfile
 
@@ -42,6 +58,7 @@ sys.stdout = io.StringIO()
 import gtpyhop                                                    # noqa: E402
 from gtpyhop.diagnostics import (explain_dead_end,                 # noqa: E402
                                  extract_action_guards, load_guards)
+from gtpyhop.diagnostics.explain import _evaluate_atoms           # noqa: E402
 sys.stdout = _stdout
 
 EXAMPLES = os.path.join(REPO, 'packages', 'gtpyhop-examples', 'src', 'gtpyhop', 'examples')
@@ -147,6 +164,100 @@ def _():
     return True, "{} guards, {} atoms, {} assignments each".format(checked, atoms_seen, len(envs))
 
 
+# --- the same, with leaves that can raise ------------------------------------
+
+class _Raises(object):
+    def __repr__(self):
+        return 'RAISES'
+
+
+RAISES = _Raises()
+
+
+class _Leaf(object):
+    """A state variable whose every lookup is logged, and may raise."""
+
+    def __init__(self, value, log):
+        self.value, self.log = value, log
+
+    def __getitem__(self, tag):
+        self.log.append(tag)
+        if self.value is RAISES:
+            raise KeyError(tag)
+        return self.value
+
+
+def tag_leaves(test_src):
+    """Give every leaf occurrence its own key, so a lookup names the occurrence."""
+    count = itertools.count()
+    return re.sub(r'state\.([pqrs])\[x\]',
+                  lambda m: 'state.{}[{}]'.format(m.group(1), next(count)), test_src)
+
+
+def first_leaf(node):
+    """The leaf Python evaluates first whenever it evaluates `node` at all."""
+    while not isinstance(node, ast.Subscript):
+        node = node.operand if isinstance(node, ast.UnaryOp) else node.values[0]
+    key = getattr(node.slice, 'value', node.slice)    # 3.8 wraps it in ast.Index
+    return key.value if isinstance(key, ast.Constant) else key
+
+
+def evaluate_alone(atom, state):
+    try:
+        return truth(atom.node, {'state': state}) != atom.negated
+    except KeyError:
+        return None
+
+
+@case('with partial leaves, only atoms Python reached can be unevaluated (short-circuit)')
+def _():
+    rng = random.Random(20261130)
+    expressions = set()
+    while len(expressions) < 400:
+        expressions.add(tag_leaves(generate(rng, rng.choice([1, 2, 3]))))
+    checked = clean = skipped_seen = 0
+    for test_src in sorted(expressions):
+        for form, negated_req, template in FORMS:
+            src = template.format(T=test_src)
+            func = ast.parse(src).body[0]
+            test = func.body[0].test
+            atoms = extract_action_guards(func, src).atoms
+            for values in itertools.product([False, True, RAISES], repeat=len(LEAVES)):
+                log = []
+                state = _S()
+                state.p, state.q, state.r, state.s = (_Leaf(v, log) for v in values)
+                try:
+                    required = truth(test, {'state': state}) != negated_req
+                except KeyError:
+                    required = None   # the action itself would have raised
+                reached = set(log)
+                results = _evaluate_atoms(atoms, 'state', state, {}, {})
+                for atom, result in zip(atoms, results):
+                    python_reached = first_leaf(atom.node) in reached
+                    if result.skipped_by is not None and python_reached:
+                        return False, ("{}: `{}` with {}: {} reported not reached, yet Python "
+                                       "evaluated it".format(form, test_src, values, atom))
+                    if result.held is not evaluate_alone(atom, state) \
+                            and result.skipped_by is None:
+                        return False, ("{}: `{}` with {}: {} held={}, alone it differs"
+                                       .format(form, test_src, values, atom, result.held))
+                    if result.held is None and result.skipped_by is None \
+                            and required is not None:
+                        return False, ("{}: `{}` with {}: {} reported unevaluated, yet the "
+                                       "test evaluated cleanly".format(form, test_src, values, atom))
+                    skipped_seen += result.skipped_by is not None
+                if required is None:
+                    continue          # the raising atom was reached: it stays unevaluated
+                clean += 1
+                blocking = [r for r in results if r.held is False]
+                if bool(blocking) == required:
+                    return False, ("{}: `{}` with {}: requirement {}, blocking {}"
+                                   .format(form, test_src, values, required, blocking))
+            checked += 1
+    return True, ("{} guards, {} cleanly-evaluating states, {} atoms not reached"
+                  .format(checked, clean, skipped_seen))
+
+
 # --- the documented idioms --------------------------------------------------
 
 @case('a bail on `A and B` is one atom, not two negations')
@@ -218,6 +329,59 @@ def _():
         report = explain_dead_end(result.trace, path)
     want = "a_go('x') was blocked by: state.fuel[x] > 0"
     return report.summary() == want, report.summary()
+
+
+# --- a short-circuit-protected atom, end to end -----------------------------
+
+FUEL = '''
+import gtpyhop
+domain = gtpyhop.Domain('guard_check_fuel')
+
+def a_drive(state, x):
+    if not hasattr(state, 'fuel') or state.fuel[x] <= 0:
+        return False
+    state.at[x] = 'there'
+    return state
+
+gtpyhop.declare_actions(a_drive)
+'''
+
+
+@case('`not hasattr(s, X) or s.X[k] <= 0` bail: hasattr blocks, the rest is not reached')
+def _():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, 'domain.py')
+        with open(path, 'w') as handle:
+            handle.write(FUEL)
+        namespace = {}
+        quiet(exec, compile(FUEL, path, 'exec'), namespace)
+        state = gtpyhop.State('s')           # no `fuel` at all
+        state.at = {'x': 'here'}
+        with quiet(gtpyhop.PlannerSession, domain=namespace['domain'], verbose=0) as session:
+            result = quiet(session.find_plan, state, [('a_drive', 'x')], trace=True, trace_state=True)
+        report = explain_dead_end(result.trace, path)
+    got = ([r.source for r in report.blocking], [r.source for r in report.not_reached],
+           [r.source for r in report.unevaluated], report.note)
+    want = (["hasattr(state, 'fuel')"], ['state.fuel[x] <= 0'], [], None)
+    return got == want and 'not reached' in report.summary(), (got, report.summary())
+
+
+@case('bundled android_netrunner `current_run is None or current_run.get(...)` bail')
+def _():
+    table = load_guards(os.path.join(EXAMPLES, 'android_netrunner', 'domain.py'))
+    guards = table['m_handle_encounter']
+    atoms = [a for a in guards.atoms if 'current_run' in a.source]
+    if [a.source for a in atoms] != ['state.current_run is None',
+                                    "state.current_run.get('run_ended')"] \
+            or len(set(a.if_id for a in atoms)) != 1:
+        return False, atoms
+    state = gtpyhop.State('s')
+    state.current_run = None
+    results = _evaluate_atoms(atoms, guards.state_param, state, {}, {})
+    got = [(r.source, r.held, r.skipped_by is not None) for r in results]
+    want = [('state.current_run is None', False, False),
+            ("state.current_run.get('run_ended')", None, True)]
+    return got == want, got
 
 
 # --- the bundled actions the fix changed --------------------------------------

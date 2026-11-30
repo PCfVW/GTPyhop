@@ -48,16 +48,24 @@ class GuardAtom(object):
     `negated` records which idiom it came from: an atom lifted from a
     guard-and-bail `if` must be inverted to become a requirement, and the
     evaluator needs to know that to decide whether the atom held.
+
+    `if_id` names the `if` statement the atom was lifted from, as that
+    statement's (lineno, col_offset). Atoms sharing it are adjacent in
+    ActionGuards.atoms and in the order Python evaluates them, which is what
+    lets the evaluator tell an atom Python's short-circuit never reached from
+    one that genuinely could not be decided. `lineno` cannot serve: a test
+    spanning several lines gives its atoms different lines.
     """
 
-    __slots__ = ("source", "state_vars", "negated", "node", "lineno")
+    __slots__ = ("source", "state_vars", "negated", "node", "lineno", "if_id")
 
-    def __init__(self, source, state_vars, negated, node, lineno):
+    def __init__(self, source, state_vars, negated, node, lineno, if_id=None):
         self.source = source
         self.state_vars = tuple(state_vars)
         self.negated = negated
         self.node = node
         self.lineno = lineno
+        self.if_id = if_id
 
     def __repr__(self):
         shape = "not ({})" if self.negated else "{}"
@@ -177,7 +185,7 @@ def _state_vars_in(node, state_param):
     return found
 
 
-def _atom_from(test, source, state_param, negated):
+def _atom_from(test, source, state_param, negated, if_id):
     text = ast.get_source_segment(source, test)
     if text is None:                      # pragma: no cover - defensive
         text = "<unavailable>"
@@ -187,6 +195,7 @@ def _atom_from(test, source, state_param, negated):
         negated=negated,
         node=test,
         lineno=getattr(test, "lineno", -1),
+        if_id=if_id,
     )
 
 
@@ -236,8 +245,12 @@ def extract_action_guards(func, source):
         else:
             continue
 
+        # _requirement_atoms yields left to right, the order Python evaluates
+        # the test in, and every atom of this `if` is appended together.
+        if_id = (node.lineno, node.col_offset)
         for test, negated in _requirement_atoms(*requirement):
-            atoms.append(_atom_from(test, source, state_param, negated=negated))
+            atoms.append(_atom_from(test, source, state_param, negated=negated,
+                                    if_id=if_id))
 
     return ActionGuards(
         name=func.name, params=args, state_param=state_param,

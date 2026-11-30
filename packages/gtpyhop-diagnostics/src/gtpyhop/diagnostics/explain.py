@@ -44,14 +44,22 @@ _REFINEMENT_DEAD_ENDS = (
 
 
 class AtomResult(object):
-    """One precondition atom, evaluated (or not) against the snapshot."""
+    """
+    One precondition atom, evaluated (or not) against the snapshot.
 
-    __slots__ = ("atom", "held", "reason")
+    `skipped_by` is set when the atom could not be evaluated but an earlier
+    atom of the same `if` had already failed: Python's short-circuit would
+    never have evaluated it, so it is not reached rather than undecided. It
+    holds the AtomResult of that earlier, failed atom.
+    """
 
-    def __init__(self, atom, held, reason=None):
+    __slots__ = ("atom", "held", "reason", "skipped_by")
+
+    def __init__(self, atom, held, reason=None, skipped_by=None):
         self.atom = atom
         self.held = held          # True, False, or None when not evaluated
         self.reason = reason      # why it could not be evaluated, if so
+        self.skipped_by = skipped_by
 
     @property
     def source(self):
@@ -62,6 +70,8 @@ class AtomResult(object):
         return self.atom.state_vars
 
     def __repr__(self):
+        if self.skipped_by is not None:
+            return "AtomResult({!r}, not reached)".format(self.source)
         if self.held is None:
             return "AtomResult({!r}, unevaluated: {})".format(self.source, self.reason)
         return "AtomResult({!r}, held={})".format(self.source, self.held)
@@ -75,6 +85,10 @@ class DeadEndReport(object):
     were false in the state the action was tried on. `candidates` is every
     atom found, and `unevaluated` those that could not be decided -- kept
     separate so an inconclusive result never masquerades as a clean one.
+    `not_reached` is kept apart from both: atoms that could not be evaluated
+    but that Python never evaluated either, because an earlier atom of the
+    same `if` had already failed and short-circuited past them. They leave
+    the diagnosis conclusive.
     """
 
     __slots__ = ("event", "action", "args", "candidates", "unevaluated",
@@ -95,6 +109,11 @@ class DeadEndReport(object):
         return [r for r in self.candidates if r.held is False]
 
     @property
+    def not_reached(self):
+        """Atoms a short-circuit skipped once an earlier one of their `if` failed."""
+        return [r for r in self.candidates if r.skipped_by is not None]
+
+    @property
     def blocking_vars(self):
         """State variable names mentioned by the blocking atoms, in order."""
         seen = []
@@ -112,6 +131,9 @@ class DeadEndReport(object):
             detail = self.note or "no precondition atom evaluated false"
             return "{}{} -- {}".format(self.action, _fmt_args(self.args), detail)
         parts = "; ".join(r.source for r in self.blocking)
+        skipped = self.not_reached
+        if skipped:
+            parts += " -- not reached: " + "; ".join(r.source for r in skipped)
         return "{}{} was blocked by: {}".format(
             self.action, _fmt_args(self.args), parts)
 
@@ -194,6 +216,47 @@ def _evaluate(atom, state_param, snapshot, bindings, namespace):
     return held, None
 
 
+def _evaluate_atoms(atoms, state_param, snapshot, bindings, namespace):
+    """
+    Evaluate every atom, marking those Python's short-circuit never reached.
+
+    Each atom is evaluated on its own, not inside its `if`'s whole test, so
+    one the test's short-circuit protects can raise here although Python
+    never evaluated it: in `if not hasattr(state, 'fuel') or state.fuel[x] <= 0:
+    return False` with no `fuel`, the second atom raises AttributeError.
+    Reporting that as undecided would make a clean diagnosis look
+    inconclusive.
+
+    The atoms of one `if` are the conjuncts of its requirement, in the order
+    Python evaluates its test, and an atom failing is exactly the operand
+    value that ends that evaluation, in either polarity: a falsy operand of
+    an `and` in a wrapping guard, a truthy operand of an `or` in a bail, and
+    through a `not` the same with the roles swapped. Once one has failed,
+    Python evaluates nothing further in that test; while all before it held,
+    Python does reach it. So an atom that could not be evaluated is not
+    reached precisely when an earlier atom of its `if` evaluated false. An
+    earlier atom that was itself undecided proves nothing either way, and
+    leaves it unevaluated.
+
+    Only undecided atoms are reclassified. One that evaluates cleanly after
+    a failure keeps its value: it is still a necessary condition, and its
+    being false in the snapshot is still true.
+    """
+    results = []
+    first_failure = {}            # if_id -> the first AtomResult that failed
+    for atom in atoms:
+        held, reason = _evaluate(atom, state_param, snapshot, bindings, namespace)
+        if_id = getattr(atom, "if_id", None)
+        skipped_by = None
+        if held is None and if_id is not None:
+            skipped_by = first_failure.get(if_id)
+        result = AtomResult(atom, held, reason, skipped_by)
+        if held is False and if_id is not None:
+            first_failure.setdefault(if_id, result)
+        results.append(result)
+    return results
+
+
 def explain_dead_end(trace, source, namespace=None):
     """
     Explain the first terminal event in `trace`.
@@ -273,12 +336,9 @@ def explain_dead_end(trace, source, namespace=None):
                   "state to test them against"))
 
     ns = dict(namespace) if namespace else {}
-    results = []
-    for atom in guards.atoms:
-        held, reason = _evaluate(atom, guards.state_param, snapshot, bindings, ns)
-        results.append(AtomResult(atom, held, reason))
+    results = _evaluate_atoms(guards.atoms, guards.state_param, snapshot, bindings, ns)
 
-    unevaluated = [r for r in results if r.held is None]
+    unevaluated = [r for r in results if r.held is None and r.skipped_by is None]
     note = None
     if not [r for r in results if r.held is False]:
         note = ("no atom evaluated false against the snapshot"
