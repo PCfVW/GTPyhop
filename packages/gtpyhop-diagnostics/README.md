@@ -117,11 +117,12 @@ Such an expression is kept whole.
 
 ### Coverage
 
-Measured against the 293 actions declared across all bundled `gtpyhop-examples`
-collections: **285 (97%) have their guards recognised.** The other 8 have no
-precondition guard to find — `drive_truck`, `load_truck`, `fly_plane`, `load_plane`
-and `putv` are unconditional, and the three `c_pay_driver` commands delegate to
-another function. An action whose check lives in a delegate is a known limitation.
+Measured against the 335 actions declared across all bundled `gtpyhop-examples`
+collections (each action name counted once per collection; commands not counted):
+**330 (98.5%) have their guards recognised.** The other 5 have no precondition guard
+to find — `drive_truck`, `load_truck`, `fly_plane`, `load_plane` and `putv` are
+unconditional. An action whose check lives in a delegate, as in the three
+`c_pay_driver` commands, is a known limitation.
 
 ## Honest degradation
 
