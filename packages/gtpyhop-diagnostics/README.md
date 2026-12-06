@@ -40,9 +40,12 @@ print(report.summary())        # "pickup('a') was blocked by: s.clear[x] == True
 report.action                  # 'pickup'
 report.args                    # ('a',)
 report.blocking                # atoms that evaluated false
+report.blocking[0].requirement # what the action required: `not (...)` for an atom a bail negates
+report.blocking[0].source      # the bare expression as written in the domain
 report.blocking_vars           # ['clear']
 report.candidates              # every guard atom found
 report.unevaluated             # atoms that could not be decided, each with a reason
+report.not_reached             # atoms an earlier failed atom of the same `if` short-circuited past
 ```
 
 `explain_dead_end` accepts a `.py` file or a directory to search, so you can point
@@ -104,17 +107,24 @@ def pickup(s, x):
 `not (A and B)` is unwrapped before splitting, so a report names the single conjunct
 that failed rather than blaming the whole condition.
 
-`or` is deliberately **not** split: with a disjunction it is the combination that
-fails, so naming one side as "the blocking precondition" would be false. Such an
-expression is kept whole.
+The same rule covers every form, by De Morgan's law: a requirement is split only where
+it is a conjunction. A bail is the negation of its test, so `if A or B: return False`
+requires `not A and not B` and yields both atoms, while `if A and B: return False` fires
+only when *both* hold, requires `not (A and B)`, and is kept whole — neither `not A` nor
+`not B` is a precondition on its own.
+
+A disjunction in the requirement is deliberately **not** split: with `A or B` it is the
+combination that fails, so naming one side as "the blocking precondition" would be false.
+Such an expression is kept whole.
 
 ### Coverage
 
-Measured against the 293 actions declared across all bundled `gtpyhop-examples`
-collections: **285 (97%) have their guards recognised.** The other 8 have no
-precondition guard to find — `drive_truck`, `load_truck`, `fly_plane`, `load_plane`
-and `putv` are unconditional, and the three `c_pay_driver` commands delegate to
-another function. An action whose check lives in a delegate is a known limitation.
+Measured against the 335 actions declared across all bundled `gtpyhop-examples`
+collections (each action name counted once per collection; commands not counted):
+**330 (98.5%) have their guards recognised.** The other 5 have no precondition guard
+to find — `drive_truck`, `load_truck`, `fly_plane`, `load_plane` and `putv` are
+unconditional. An action whose check lives in a delegate, as in the three
+`c_pay_driver` commands, is a known limitation.
 
 ## Honest degradation
 
@@ -130,6 +140,7 @@ what it could not determine, so every degraded case is reported rather than rais
 | dead end is `malformed_return` | reported as such, with what the action actually returned |
 | action's source not found | says so, naming the action and where it looked |
 | an atom raises, or calls an unresolvable helper | that atom lands in `unevaluated` with the reason |
+| an atom raises after an earlier atom of the same `if` failed (`if not hasattr(state, 'fuel') or state.fuel[x] <= 0`) | it lands in `not_reached`: Python's short-circuit never evaluated it either, so the diagnosis stays conclusive |
 
 ## A note on executing domain code
 

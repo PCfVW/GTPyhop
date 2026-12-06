@@ -26,8 +26,9 @@ idioms, and this module handles both:
   The `if` *wraps the effects*, so the requirement is the test itself, and
   failure falls off the end of the function as None.
 
-Each requirement is then split on `and` into atoms, so a report can name the
-single conjunct that did not hold rather than the whole boolean expression.
+Each requirement is then split into atoms -- the conjuncts of its negation
+normal form, see _requirement_atoms -- so a report can name the single
+conjunct that did not hold rather than the whole boolean expression.
 
 Rendering uses ast.get_source_segment (3.8+) rather than ast.unparse (3.9+),
 for the same reason this package parses with stdlib ast instead of LibCST:
@@ -44,24 +45,41 @@ class GuardAtom(object):
     One conjunct of an action's precondition, with everything needed to
     evaluate it later and to describe it to a human.
 
-    `negated` records which idiom it came from: an atom lifted from a
-    guard-and-bail `if` must be inverted to become a requirement, and the
-    evaluator needs to know that to decide whether the atom held.
+    `source` is the domain's own text of the sub-expression, and `negated` is
+    its polarity within the requirement: when True, the requirement needs
+    `source` to be false. It does not say which idiom the atom came from -- a
+    bail `if not A or not B: return False` gives A and B with negated False,
+    and a wrapping `if not (A or B):` gives them with negated True. The
+    evaluator needs it to decide whether the atom held, and `requirement` is
+    the text to show a reader, `not (source)` when negated: `source` alone
+    would state the opposite of what the action requires.
+
+    `if_id` names the `if` statement the atom was lifted from, as that
+    statement's (lineno, col_offset). Atoms sharing it are adjacent in
+    ActionGuards.atoms and in the order Python evaluates them, which is what
+    lets the evaluator tell an atom Python's short-circuit never reached from
+    one that genuinely could not be decided. `lineno` cannot serve: a test
+    spanning several lines gives its atoms different lines.
     """
 
-    __slots__ = ("source", "state_vars", "negated", "node", "lineno")
+    __slots__ = ("source", "state_vars", "negated", "node", "lineno", "if_id")
 
-    def __init__(self, source, state_vars, negated, node, lineno):
+    def __init__(self, source, state_vars, negated, node, lineno, if_id=None):
         self.source = source
         self.state_vars = tuple(state_vars)
         self.negated = negated
         self.node = node
         self.lineno = lineno
+        self.if_id = if_id
+
+    @property
+    def requirement(self):
+        """What the action requires of this atom, as text: `source`, or `not (source)`."""
+        return "not ({})".format(self.source) if self.negated else self.source
 
     def __repr__(self):
-        shape = "not ({})" if self.negated else "{}"
         return "GuardAtom({!r}, vars={}, line={})".format(
-            shape.format(self.source), list(self.state_vars), self.lineno)
+            self.requirement, list(self.state_vars), self.lineno)
 
 
 class ActionGuards(object):
@@ -101,19 +119,53 @@ def _returns_name(node, name):
     return False
 
 
-def _split_conjuncts(test):
-    """Break `a and b and c` into [a, b, c]; anything else stays whole.
-
-    `or` is deliberately NOT split: with a disjunction it is the combination
-    that fails, so naming one side as "the blocking precondition" would be a
-    lie. The whole expression is kept as a single atom instead.
+def _requirement_atoms(test, negated):
     """
-    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+    Split one requirement into atoms whose conjunction is exactly it.
+
+    The requirement is `test` itself when `negated` is False, and `not test`
+    when it is True (the `if` bails). Only a *conjunction* may be split: each
+    conjunct is then necessary on its own, so whichever one evaluates false
+    really did block the action. A disjunction may not -- with `A or B` it is
+    the combination that fails, so naming one side as "the blocking
+    precondition" would be a lie -- and it is kept whole as a single atom.
+
+    Which `and`s and `or`s count as a conjunction depends on the polarity, by
+    De Morgan's law:
+
+        requirement `A and B`         ->  A, B
+        requirement `not (A or B)`    ->  not A, not B
+        requirement `not (A and B)`   ->  kept whole (it is `not A or not B`)
+        requirement `A or B`          ->  kept whole
+
+    and `not` flips the polarity of what it wraps. That is the negation normal
+    form of the requirement, split at its top-level `and`s -- one rule for
+    both idioms, so a bail on `A and B` cannot be split as if its requirement
+    were `not A and not B`.
+
+    Returns [(node, negated), ...], every node a sub-expression of `test`, so
+    each atom can still be rendered from and evaluated as the domain's own
+    source. A `not` is looked through wherever the polarity is negative,
+    whether or not that splits anything: kept, it would be an atom reading
+    `not (not X)`, and the positive `X` is the clearer thing to report. That
+    covers the double negation of `if not (...): return False`, and equally a
+    `not` deeper down, such as the `not B` of a wrapping
+    `if not (A or not B):`, which splits nothing and still yields `B`. Where
+    the polarity is positive, a `not` is looked through only when that splits
+    something, and a lone `not X` otherwise stays as written.
+    """
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        inner = _requirement_atoms(test.operand, not negated)
+        if negated or len(inner) > 1:
+            return inner
+        return [(test, negated)]
+    splits_on = ast.Or if negated else ast.And
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, splits_on):
         atoms = []
         for value in test.values:
-            atoms.extend(_split_conjuncts(value))
+            atoms.extend(_requirement_atoms(value, negated))
         return atoms
-    return [test]
+    return [(test, negated)]
 
 
 def _state_vars_in(node, state_param):
@@ -146,7 +198,7 @@ def _state_vars_in(node, state_param):
     return found
 
 
-def _atom_from(test, source, state_param, negated):
+def _atom_from(test, source, state_param, negated, if_id):
     text = ast.get_source_segment(source, test)
     if text is None:                      # pragma: no cover - defensive
         text = "<unavailable>"
@@ -156,6 +208,7 @@ def _atom_from(test, source, state_param, negated):
         negated=negated,
         node=test,
         lineno=getattr(test, "lineno", -1),
+        if_id=if_id,
     )
 
 
@@ -178,25 +231,16 @@ def extract_action_guards(func, source):
 
         if _returns_falsey(node.body):
             # Guard-and-bail: the requirement is the negation of the test.
-            #
-            # The dominant form is `if not (A and B): return False`, where
-            # the requirement is plainly `A and B` -- so unwrap the `not`
-            # first and split *that*. Otherwise the whole conjunction would
-            # be reported as one opaque atom and the report could only say
-            # "not (A and B) failed", when it could say which of A or B did.
-            if isinstance(node.test, ast.UnaryOp) and isinstance(node.test.op, ast.Not):
-                for conjunct in _split_conjuncts(node.test.operand):
-                    atoms.append(_atom_from(conjunct, source, state_param, negated=False))
-            else:
-                # e.g. `if state.broken[x]: return False` -- the requirement
-                # is the negation, which cannot be decomposed further.
-                for conjunct in _split_conjuncts(node.test):
-                    atoms.append(_atom_from(conjunct, source, state_param, negated=True))
+            # In the dominant form, `if not (A and B): return False`, that is
+            # plainly `A and B`, which _requirement_atoms unwraps and splits so
+            # a report can say which of A or B failed. A bail on `A or B`
+            # requires `not A and not B` and is split into both; a bail on
+            # `A and B` requires only `not (A and B)` and is kept whole.
+            requirement = (node.test, True)
         elif _returns_name(node.body, state_param):
-            # Wrapping guard: the test itself is the requirement. Not split
-            # by `or` (see _split_conjuncts) and not descended into further.
-            for conjunct in _split_conjuncts(node.test):
-                atoms.append(_atom_from(conjunct, source, state_param, negated=False))
+            # Wrapping guard: the test itself is the requirement. Not
+            # descended into further.
+            requirement = (node.test, False)
         elif node.orelse and _returns_falsey(node.orelse):
             # `if <cond>: <something> else: return False` -- the else bails,
             # so the test is the requirement, exactly as for a wrapping guard.
@@ -210,8 +254,16 @@ def extract_action_guards(func, source):
             # return False` there has a body the earlier cases already
             # recognise -- but the shape is legal and appears in generated
             # domains, which are what this package exists to diagnose.
-            for conjunct in _split_conjuncts(node.test):
-                atoms.append(_atom_from(conjunct, source, state_param, negated=False))
+            requirement = (node.test, False)
+        else:
+            continue
+
+        # _requirement_atoms yields left to right, the order Python evaluates
+        # the test in, and every atom of this `if` is appended together.
+        if_id = (node.lineno, node.col_offset)
+        for test, negated in _requirement_atoms(*requirement):
+            atoms.append(_atom_from(test, source, state_param, negated=negated,
+                                    if_id=if_id))
 
     return ActionGuards(
         name=func.name, params=args, state_param=state_param,
